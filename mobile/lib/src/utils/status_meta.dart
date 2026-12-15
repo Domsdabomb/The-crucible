@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 /// Display metadata for the API's job statuses and priorities.
 /// Statuses are lowercase snake_case per API_CONTRACT.md.

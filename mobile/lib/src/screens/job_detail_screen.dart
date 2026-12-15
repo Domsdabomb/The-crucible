@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../api/api_exception.dart';
 import '../models/job.dart';
@@ -151,6 +151,7 @@ class _JobDetailScreenState extends State<JobDetailScreen> {
                   border: OutlineInputBorder(),
                 ),
                 maxLines: 2,
+                onChanged: (_) => setSheet(() {}),
               ),
               const SizedBox(height: 16),
               FilledButton(

@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../api/api_exception.dart';
 import '../state/session.dart';
@@ -138,6 +138,11 @@ class _JobIntakeScreenState extends State<JobIntakeScreen> {
         SnackBar(
             content: Text(e.message),
             backgroundColor: Colors.red.shade700),
+      );
+    } catch (_) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Could not reach the server.')),
       );
     } finally {
       if (mounted) setState(() => _busy = false);

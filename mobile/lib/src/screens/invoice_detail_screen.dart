@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../api/api_exception.dart';
 import '../models/invoice.dart';
@@ -268,6 +268,14 @@ Future<int?> showCreateInvoiceDialog(
                         ScaffoldMessenger.of(ctx).showSnackBar(SnackBar(
                             content: Text(e.message),
                             backgroundColor: Colors.red.shade700));
+                      }
+                      setState(() => busy = false);
+                    } catch (_) {
+                      if (ctx.mounted) {
+                        ScaffoldMessenger.of(ctx).showSnackBar(
+                          const SnackBar(
+                              content: Text('Could not reach the server.')),
+                        );
                       }
                       setState(() => busy = false);
                     }
