@@ -34,6 +34,8 @@ def create_app(test_config: dict | None = None) -> Flask:
     # ── Database ──────────────────────────────────────────────────────────────
     from app import db as db_module
     db_module.init_app(app)
+    with app.app_context():
+        db_module.migrate_db()
 
     # ── Blueprints ────────────────────────────────────────────────────────────
     from app.admin import admin_bp
