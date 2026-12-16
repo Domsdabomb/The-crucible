@@ -65,7 +65,7 @@ jobs:
           flutter build apk --release
 
       - name: Release APK
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           tag_name: "${{ github.ref_type == 'tag' && github.ref_name || format('app-build-{0}', github.run_number) }}"
           files: mobile/build/app/outputs/flutter-apk/app-release.apk
