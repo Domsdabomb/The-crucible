@@ -6,6 +6,7 @@ permissions (admin-only), and the static web manifest.
 """
 
 import json
+import threading
 
 
 # ── helpers (mirrors tests/test_roles.py — module-local there) ──────────────
@@ -162,6 +163,137 @@ def test_invoices_export_admin(app, csrf_extractor):
     assert len(lines) == 2
     assert lines[1].startswith(f"{invoice_id},unpaid,Job Customer,+12505550306,{job_id},")
     assert ",0,0.00,0.00" in lines[1]  # coins_applied, discount, amount_due
+
+
+def test_invoice_create_duplicate_job_is_rejected(app, db, csrf_extractor):
+    admin = _setup_admin(app, csrf_extractor)
+    job_id = _create_job(admin, csrf_extractor, "+12505550307")
+    invoice_id = _create_invoice(admin, csrf_extractor, job_id)
+
+    resp = admin.get(f"/admin/jobs/{job_id}/invoice/new", follow_redirects=True)
+    assert resp.status_code == 200
+    assert f"Job #{job_id} already has invoice #{invoice_id}.".encode() in resp.data
+
+    token = csrf_extractor(admin.get(f"/admin/invoices/{invoice_id}").get_data(as_text=True))
+    resp = admin.post(f"/admin/jobs/{job_id}/invoice/new", data={
+        "coins_applied": "0", "notes": "", "csrf_token": token,
+    }, follow_redirects=True)
+    assert resp.status_code == 200
+    assert resp.request.path == f"/admin/invoices/{invoice_id}"
+    assert b"already has invoice" in resp.data
+    count = db.execute(
+        "SELECT COUNT(*) AS cnt FROM invoices WHERE job_id = ?", (job_id,)
+    ).fetchone()["cnt"]
+    assert count == 1
+
+
+def test_invoice_detail_hides_sms_button_when_paid(app, csrf_extractor):
+    admin = _setup_admin(app, csrf_extractor)
+    job_id = _create_job(admin, csrf_extractor, "+12505550308")
+    invoice_id = _create_invoice(admin, csrf_extractor, job_id)
+
+    html = admin.get(f"/admin/invoices/{invoice_id}").get_data(as_text=True)
+    assert "Send Invoice SMS" in html
+
+    token = csrf_extractor(html)
+    admin.post(f"/admin/invoices/{invoice_id}/mark-paid", data={
+        "csrf_token": token,
+    })
+    html = admin.get(f"/admin/invoices/{invoice_id}").get_data(as_text=True)
+    assert "Send Invoice SMS" not in html
+
+
+def test_paid_invoice_sms_says_paid_in_full(app, db, csrf_extractor):
+    admin = _setup_admin(app, csrf_extractor)
+    job_id = _create_job(admin, csrf_extractor, "+12505550309")
+    invoice_id = _create_invoice(admin, csrf_extractor, job_id)
+
+    html = admin.get(f"/admin/invoices/{invoice_id}").get_data(as_text=True)
+    token = csrf_extractor(html)
+    admin.post(f"/admin/invoices/{invoice_id}/mark-paid", data={
+        "csrf_token": token,
+    })
+    admin.post(f"/admin/invoices/{invoice_id}/send-sms", data={
+        "csrf_token": token,
+    })
+    row = db.execute(
+        "SELECT message_body FROM sms_log ORDER BY id DESC LIMIT 1"
+    ).fetchone()
+    assert "Amount due" not in row["message_body"]
+    assert "paid in full" in row["message_body"]
+
+
+def test_invoice_create_race_creates_one_invoice(
+    app, db, csrf_extractor, monkeypatch
+):
+    admin = _setup_admin(app, csrf_extractor)
+    job_id = _create_job(admin, csrf_extractor, "+12505550310")
+    db.execute(
+        "UPDATE repair_jobs SET labour_cents = 10000 WHERE id = ?",
+        (job_id,),
+    )
+    db.execute(
+        "INSERT INTO wallets (customer_id, balance_coins) "
+        "SELECT customer_id, 10 FROM repair_jobs WHERE id = ?",
+        (job_id,),
+    )
+    db.commit()
+
+    other = app.test_client()
+    _login(other, csrf_extractor, "boss", "bosspassword1")
+    tokens = [
+        csrf_extractor(
+            admin.get(f"/admin/jobs/{job_id}").get_data(as_text=True)
+        ),
+        csrf_extractor(
+            other.get(f"/admin/jobs/{job_id}").get_data(as_text=True)
+        ),
+    ]
+
+    from app.admin.routes import calc_max_coins as real_calc_max_coins
+
+    barrier = threading.Barrier(2, timeout=10)
+
+    def slow_calc(subtotal_cents, balance_coins):
+        barrier.wait()
+        return real_calc_max_coins(subtotal_cents, balance_coins)
+
+    monkeypatch.setattr("app.admin.routes.calc_max_coins", slow_calc)
+    results = []
+    clients = [admin, other]
+
+    def post_invoice(i):
+        resp = clients[i].post(
+            f"/admin/jobs/{job_id}/invoice/new",
+            data={
+                "coins_applied": "1", "notes": "",
+                "csrf_token": tokens[i],
+            },
+            follow_redirects=True,
+        )
+        results.append((resp.status_code, resp.get_data(as_text=True)))
+
+    threads = [
+        threading.Thread(target=post_invoice, args=(i,)) for i in range(2)
+    ]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=15)
+
+    assert sorted(code for code, _ in results) == [200, 200]
+    assert sum("already has invoice" in body for _, body in results) == 1
+    count = db.execute(
+        "SELECT COUNT(*) AS cnt FROM invoices WHERE job_id = ?", (job_id,)
+    ).fetchone()["cnt"]
+    assert count == 1
+    balance = db.execute(
+        "SELECT w.balance_coins FROM wallets w "
+        "JOIN repair_jobs rj ON rj.customer_id = w.customer_id "
+        "WHERE rj.id = ?",
+        (job_id,),
+    ).fetchone()["balance_coins"]
+    assert balance == 9
 
 
 def test_invoices_export_technician_forbidden(app, db, csrf_extractor):

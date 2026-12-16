@@ -22,6 +22,7 @@ class _InvoiceDetailScreenState extends State<InvoiceDetailScreen> {
   Invoice? _invoice;
   String? _error;
   bool _loading = true;
+  bool _busy = false;
 
   @override
   void initState() {
@@ -54,6 +55,76 @@ class _InvoiceDetailScreenState extends State<InvoiceDetailScreen> {
         _error = 'Could not reach the server.';
         _loading = false;
       });
+    }
+  }
+
+  void _showMessage(String text, {bool error = false}) {
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(text),
+        backgroundColor: error ? Colors.red.shade700 : null,
+      ),
+    );
+  }
+
+  /// POST with shared busy state and error feedback.
+  /// Returns null on failure. A conflict means the server state changed,
+  /// so reload the invoice.
+  Future<Map<String, dynamic>?> _post(String path) async {
+    setState(() => _busy = true);
+    try {
+      return await widget.session.api.post(path);
+    } on ApiException catch (e) {
+      if (!mounted) return null;
+      _showMessage(e.message, error: true);
+      if (e.code == 'conflict') _load();
+      return null;
+    } catch (_) {
+      if (mounted) _showMessage('Could not reach the server.', error: true);
+      return null;
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  Future<void> _markPaid() async {
+    final inv = _invoice;
+    if (inv == null || inv.isPaid) return;
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Mark invoice as paid?'),
+        content: Text(
+          'This records invoice #${inv.id} (${formatCents(inv.amountDueCents)}) as paid.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('Mark as paid'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+    final json = await _post('/invoices/${widget.invoiceId}/mark-paid');
+    if (json == null || !mounted) return;
+    setState(() => _invoice = Invoice.fromJson(json));
+    _showMessage('Invoice #${widget.invoiceId} marked as paid.');
+  }
+
+  Future<void> _sendSms() async {
+    final json = await _post('/invoices/${widget.invoiceId}/send-sms');
+    if (json == null || !mounted) return;
+    if (json['success'] == true) {
+      _showMessage('Invoice SMS sent.');
+    } else {
+      _showMessage(
+          'SMS failed: ${json['error_message'] ?? 'unknown error'}',
+          error: true);
     }
   }
 
@@ -156,6 +227,25 @@ class _InvoiceDetailScreenState extends State<InvoiceDetailScreen> {
             ),
           ),
         ],
+        const SizedBox(height: 16),
+        if (!inv.isPaid) ...[
+          FilledButton.icon(
+            onPressed: _busy ? null : _markPaid,
+            icon: const Icon(Icons.check_circle_outline),
+            label: const Text('Mark as paid'),
+          ),
+          const SizedBox(height: 8),
+          OutlinedButton.icon(
+            onPressed: _busy ? null : _sendSms,
+            icon: const Icon(Icons.sms_outlined),
+            label: const Text('Send invoice SMS'),
+          ),
+        ],
+        if (_busy) ...[
+          const SizedBox(height: 12),
+          const Center(child: CircularProgressIndicator()),
+        ],
+        const SizedBox(height: 16),
       ],
     );
   }
@@ -212,84 +302,88 @@ Future<int?> showCreateInvoiceDialog(
   bool busy = false;
   return showDialog<int>(
     context: context,
+    barrierDismissible: false,
     builder: (ctx) => StatefulBuilder(
-      builder: (ctx, setState) => AlertDialog(
-        title: Text('Invoice for job #$jobId'),
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            TextField(
-              controller: coins,
-              keyboardType: TextInputType.number,
-              decoration: const InputDecoration(
-                labelText: 'Crucible Coins to apply (optional)',
-                border: OutlineInputBorder(),
-                helperText: 'Capped at 25% of subtotal server-side.',
+      builder: (ctx, setState) => PopScope(
+        canPop: !busy,
+        child: AlertDialog(
+          title: Text('Invoice for job #$jobId'),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              TextField(
+                controller: coins,
+                keyboardType: TextInputType.number,
+                decoration: const InputDecoration(
+                  labelText: 'Crucible Coins to apply (optional)',
+                  border: OutlineInputBorder(),
+                  helperText: 'Capped at 25% of subtotal server-side.',
+                ),
               ),
-            ),
-            const SizedBox(height: 12),
-            TextField(
-              controller: notes,
-              decoration: const InputDecoration(
-                labelText: 'Notes (optional)',
-                border: OutlineInputBorder(),
+              const SizedBox(height: 12),
+              TextField(
+                controller: notes,
+                decoration: const InputDecoration(
+                  labelText: 'Notes (optional)',
+                  border: OutlineInputBorder(),
+                ),
+                maxLines: 2,
               ),
-              maxLines: 2,
-            ),
-          ],
-        ),
-        actions: [
-          TextButton(
-              onPressed: () => Navigator.pop(ctx),
-              child: const Text('Cancel')),
-          FilledButton(
-            onPressed: busy
-                ? null
-                : () async {
-                    setState(() => busy = true);
-                    try {
-                      final body = <String, dynamic>{'job_id': jobId};
-                      final coinsInt =
-                          int.tryParse(coins.text.trim());
-                      if (coinsInt != null && coinsInt > 0) {
-                        body['coins_applied'] = coinsInt;
-                      }
-                      if (notes.text.trim().isNotEmpty) {
-                        body['notes'] = notes.text.trim();
-                      }
-                      final json =
-                          await session.api.post('/invoices', body: body);
-                      if (ctx.mounted) {
-                        Navigator.pop(
-                            ctx, (json['id'] as num).toInt());
-                      }
-                    } on ApiException catch (e) {
-                      if (ctx.mounted) {
+            ],
+          ),
+          actions: [
+            TextButton(
+                onPressed: busy ? null : () => Navigator.pop(ctx),
+                child: const Text('Cancel')),
+            FilledButton(
+              onPressed: busy
+                  ? null
+                  : () async {
+                      setState(() => busy = true);
+                      try {
+                        final body = <String, dynamic>{'job_id': jobId};
+                        final coinsInt = int.tryParse(coins.text.trim());
+                        if (coinsInt != null && coinsInt > 0) {
+                          body['coins_applied'] = coinsInt;
+                        }
+                        if (notes.text.trim().isNotEmpty) {
+                          body['notes'] = notes.text.trim();
+                        }
+                        final json =
+                            await session.api.post('/invoices', body: body);
+                        if (ctx.mounted) {
+                          Navigator.pop(
+                              ctx, (json['id'] as num).toInt());
+                        }
+                      } on ApiException catch (e) {
+                        if (!ctx.mounted) return;
+                        setState(() => busy = false);
                         ScaffoldMessenger.of(ctx).showSnackBar(SnackBar(
                             content: Text(e.message),
                             backgroundColor: Colors.red.shade700));
-                      }
-                      setState(() => busy = false);
-                    } catch (_) {
-                      if (ctx.mounted) {
+                      } catch (_) {
+                        if (!ctx.mounted) return;
+                        setState(() => busy = false);
                         ScaffoldMessenger.of(ctx).showSnackBar(
                           const SnackBar(
                               content: Text('Could not reach the server.')),
                         );
                       }
-                      setState(() => busy = false);
-                    }
-                  },
-            child: busy
-                ? const SizedBox(
-                    width: 18,
-                    height: 18,
-                    child: CircularProgressIndicator(
-                        strokeWidth: 2, color: Colors.white))
-                : const Text('Create'),
-          ),
-        ],
+                    },
+              child: busy
+                  ? const SizedBox(
+                      width: 18,
+                      height: 18,
+                      child: CircularProgressIndicator(
+                          strokeWidth: 2, color: Colors.white))
+                  : const Text('Create'),
+            ),
+          ],
+        ),
       ),
     ),
-  );
+  ).whenComplete(() {
+    coins.dispose();
+    notes.dispose();
+  });
 }

@@ -105,18 +105,21 @@ def test_dashboard_revenue_totals(admin_client, db):
         "INSERT INTO devices (customer_id, make, model) VALUES (?, ?, ?)",
         (cust, "Apple", "iPhone 15"),
     ).lastrowid
-    job = db.execute(
-        "INSERT INTO repair_jobs (device_id, customer_id) VALUES (?, ?)",
-        (dev, cust),
-    ).lastrowid
+    jobs = [
+        db.execute(
+            "INSERT INTO repair_jobs (device_id, customer_id) VALUES (?, ?)",
+            (dev, cust),
+        ).lastrowid
+        for _ in range(3)
+    ]
     db.commit()
 
     # Paid this month: $100
-    _invoice_row(db, cust, job, 10000, status="paid", paid_at=_paid_this_month())
+    _invoice_row(db, cust, jobs[0], 10000, status="paid", paid_at=_paid_this_month())
     # Paid last month: $50 — counts toward all-time, not this month
-    _invoice_row(db, cust, job, 5000, status="paid", paid_at=_paid_last_month())
+    _invoice_row(db, cust, jobs[1], 5000, status="paid", paid_at=_paid_last_month())
     # Unpaid: $25
-    _invoice_row(db, cust, job, 2500, status="unpaid")
+    _invoice_row(db, cust, jobs[2], 2500, status="unpaid")
 
     resp = admin_client.get("/admin/", headers={"Accept": "application/json"})
     assert resp.status_code == 200
@@ -141,9 +144,13 @@ def test_dashboard_revenue_renders_in_html(admin_client, db):
         "INSERT INTO repair_jobs (device_id, customer_id) VALUES (?, ?)",
         (dev, cust),
     ).lastrowid
+    job2 = db.execute(
+        "INSERT INTO repair_jobs (device_id, customer_id) VALUES (?, ?)",
+        (dev, cust),
+    ).lastrowid
     db.commit()
     _invoice_row(db, cust, job, 12345, status="paid", paid_at=_paid_this_month())
-    _invoice_row(db, cust, job, 6700, status="unpaid")
+    _invoice_row(db, cust, job2, 6700, status="unpaid")
 
     resp = admin_client.get("/admin/")
     assert resp.status_code == 200

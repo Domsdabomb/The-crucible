@@ -226,7 +226,7 @@ CREATE TABLE IF NOT EXISTS invoices (
                      DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
 );
 
-CREATE INDEX IF NOT EXISTS idx_invoices_job      ON invoices (job_id);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_invoices_job ON invoices (job_id);
 CREATE INDEX IF NOT EXISTS idx_invoices_customer ON invoices (customer_id);
 
 -- ─────────────────────────────────────────────

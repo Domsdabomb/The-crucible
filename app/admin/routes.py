@@ -11,6 +11,7 @@ BC tax rates applied server-side:
 
 import csv
 import io
+import logging
 import re
 import sqlite3
 from datetime import datetime, timezone
@@ -31,12 +32,19 @@ from flask import (
 from app.db import get_db
 from app.services.auth import login_required, admin_required, create_admin
 from app.services.crypto import encrypt_passcode, decrypt_passcode
-from app.services.sms_service import sms_intake, sms_ready, send_sms
+from app.services.sms_service import (
+    sms_error_result,
+    sms_intake,
+    sms_invoice,
+    sms_ready,
+)
 from app.services.wallet import (
     add_coins, calc_max_coins, get_or_create_wallet,
     reward_job_pickup, spend_coins, COIN_VALUE_CENTS,
 )
 from . import admin_bp
+
+log = logging.getLogger(__name__)
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Constants
@@ -532,42 +540,41 @@ def job_update_status(job_id: int):
             db, job_id, old_status=old_status,
             new_status=new_status, changed_by=changed_by, note=note,
         )
+        db.commit()
+    except Exception:
+        db.execute("ROLLBACK")
+        raise
 
-        # ── Auto-fire SMS when job becomes ready ─────────────────────────────
-        # ── Reward coins when job is picked up ───────────────────────────────
-        sms_result = None
-        if new_status == "ready":
+    # Side effects after commit: failures must not undo the saved transition
+    # or trigger a rollback with no open transaction.
+    sms_result = None
+    if new_status == "ready":
+        try:
             customer = db.execute(
                 "SELECT name, phone FROM customers WHERE id = ?",
                 (job["customer_id"],),
             ).fetchone()
-            if customer:
-                db.commit()
-                sms_result = sms_ready(
-                    phone=customer["phone"],
-                    customer_name=customer["name"],
-                    job_id=job_id,
-                    customer_id=job["customer_id"],
-                )
-            else:
-                db.commit()
-        elif new_status == "picked_up":
+            sms_result = sms_ready(
+                phone=customer["phone"],
+                customer_name=customer["name"],
+                job_id=job_id,
+                customer_id=job["customer_id"],
+            )
+        except Exception:
+            log.exception("Ready SMS failed for job %s", job_id)
+            db.rollback()
+    elif new_status == "picked_up":
+        try:
             job_full = db.execute(
                 "SELECT total_cents FROM repair_jobs WHERE id = ?", (job_id,)
             ).fetchone()
-            total_cents = job_full["total_cents"] if job_full else 0
+            reward_job_pickup(
+                db, job["customer_id"], job_id, job_full["total_cents"]
+            )
             db.commit()
-            try:
-                reward_job_pickup(db, job["customer_id"], job_id, total_cents)
-                db.commit()
-            except Exception:
-                pass  # reward failure should not block the status update
-        else:
-            db.commit()
-
-    except Exception:
-        db.execute("ROLLBACK")
-        raise
+        except Exception:
+            log.exception("Pickup reward failed for job %s", job_id)
+            db.rollback()  # remove any partial wallet write
 
     if _wants_json():
         resp: dict = {"success": True, "new_status": new_status}
@@ -691,24 +698,26 @@ def job_new():
             db, job_id, old_status=None, new_status="received",
             changed_by="intake", note="Job created at intake.",
         )
-
-        # Commit before SMS (sms_service does its own commit for sms_log)
         db.commit()
-
-        # Send intake SMS
-        sms_result = sms_intake(
-            phone=customer_phone,
-            customer_name=customer_name,
-            job_id=job_id,
-            customer_id=customer_id,
-        )
-
     except sqlite3.IntegrityError as e:
         db.execute("ROLLBACK")
         return _job_new_error_response(db, [f"Could not save job (data conflict): {e}"])
     except Exception:
         db.execute("ROLLBACK")
         raise
+
+    # Send intake SMS after commit: a failure must not undo the saved job.
+    try:
+        sms_result = sms_intake(
+            phone=customer_phone,
+            customer_name=customer_name,
+            job_id=job_id,
+            customer_id=customer_id,
+        )
+    except Exception as e:
+        log.exception("Intake SMS failed for job %s", job_id)
+        db.rollback()  # clear any partial sms_log write
+        sms_result = sms_error_result(e)
 
     if _wants_json():
         return jsonify({"success": True, "job_id": job_id, "sms": sms_result}), 201
@@ -1157,6 +1166,14 @@ def invoices_export_csv():
     )
 
 
+def _invoice_id_for_job(db, job_id: int) -> int | None:
+    row = db.execute(
+        "SELECT id FROM invoices WHERE job_id = ? ORDER BY id LIMIT 1",
+        (job_id,),
+    ).fetchone()
+    return row["id"] if row else None
+
+
 @admin_bp.route("/jobs/<int:job_id>/invoice/new", methods=["GET", "POST"])
 @admin_required
 def invoice_new(job_id: int):
@@ -1177,6 +1194,11 @@ def invoice_new(job_id: int):
 
     if job is None:
         abort(404)
+
+    existing_invoice = _invoice_id_for_job(db, job_id)
+    if existing_invoice is not None:
+        flash(f"Job #{job_id} already has invoice #{existing_invoice}.", "error")
+        return redirect(url_for("admin.invoice_detail", invoice_id=existing_invoice))
 
     job = dict(job)
     wallet = get_or_create_wallet(db, job["customer_id"])
@@ -1207,7 +1229,7 @@ def invoice_new(job_id: int):
     discount_cents = coins_to_apply * COIN_VALUE_CENTS
 
     try:
-        db.execute("BEGIN")
+        db.execute("BEGIN IMMEDIATE")
 
         if coins_to_apply > 0:
             spend_coins(db, job["customer_id"], coins_to_apply,
@@ -1231,6 +1253,13 @@ def invoice_new(job_id: int):
         db.execute("ROLLBACK")
         flash(str(e), "error")
         return redirect(url_for("admin.invoice_new", job_id=job_id))
+    except sqlite3.IntegrityError:
+        db.execute("ROLLBACK")
+        existing_invoice = _invoice_id_for_job(db, job_id)
+        if existing_invoice is not None:
+            flash(f"Job #{job_id} already has invoice #{existing_invoice}.", "error")
+            return redirect(url_for("admin.invoice_detail", invoice_id=existing_invoice))
+        raise
     except Exception:
         db.execute("ROLLBACK")
         raise
@@ -1305,19 +1334,14 @@ def invoice_send_sms(invoice_id: int):
     if inv is None:
         abort(404)
 
-    inv = dict(inv)
-    amount_dollars = inv["amount_due_cents"] / 100
-    body = (
-        f"Hi {inv['customer_name']}, your invoice for Job #{inv['job_id']} "
-        f"({inv['make']} {inv['model']}) is ready. "
-        f"Amount due: ${amount_dollars:.2f} CAD. "
-        f"Thank you for choosing The Crucible!"
-    )
-    result = send_sms(
+    result = sms_invoice(
         phone=inv["customer_phone"],
-        message=body,
-        customer_id=inv["customer_id"],
+        customer_name=inv["customer_name"],
         job_id=inv["job_id"],
+        customer_id=inv["customer_id"],
+        device=f"{inv['make']} {inv['model']}",
+        amount_due_cents=inv["amount_due_cents"],
+        paid=inv["status"] == "paid",
     )
     if result.get("success"):
         flash("Invoice SMS sent.", "success")

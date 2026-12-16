@@ -8,7 +8,7 @@ import '../utils/format.dart';
 import '../widgets/empty_state.dart';
 import 'invoice_detail_screen.dart';
 
-/// Admin invoice list with pagination.
+/// Admin invoice list with status filter and pagination.
 class InvoicesScreen extends StatefulWidget {
   const InvoicesScreen({super.key, required this.session});
 
@@ -19,14 +19,22 @@ class InvoicesScreen extends StatefulWidget {
 }
 
 class _InvoicesScreenState extends State<InvoicesScreen> {
+  static const _filters = <String?, String>{
+    null: 'All',
+    'unpaid': 'Unpaid',
+    'paid': 'Paid',
+  };
+
   final _scrollController = ScrollController();
 
   List<Invoice> _invoices = [];
   bool _loading = true;
   bool _loadingMore = false;
   String? _error;
+  String? _statusFilter;
   int _page = 1;
   int _total = 0;
+  int _requestId = 0;
   static const _perPage = 20;
 
   @override
@@ -52,9 +60,17 @@ class _InvoicesScreenState extends State<InvoicesScreen> {
     }
   }
 
+  Map<String, String> _query(int page) => {
+        'page': '$page',
+        'per_page': '$_perPage',
+        'status': ?_statusFilter,
+      };
+
   Future<void> _load({required bool reset}) async {
+    final requestId = ++_requestId;
     setState(() {
       _loading = true;
+      _loadingMore = false;
       _error = null;
       if (reset) {
         _page = 1;
@@ -62,11 +78,11 @@ class _InvoicesScreenState extends State<InvoicesScreen> {
       }
     });
     try {
-      final json = await widget.session.api.get('/invoices', query: {
-        'page': '$_page',
-        'per_page': '$_perPage',
-      });
-      if (!mounted) return;
+      final json = await widget.session.api.get(
+        '/invoices',
+        query: _query(_page),
+      );
+      if (!mounted || requestId != _requestId) return;
       final paged = Paged<Invoice>.fromJson(json, Invoice.fromJson);
       setState(() {
         _invoices = paged.data;
@@ -74,13 +90,13 @@ class _InvoicesScreenState extends State<InvoicesScreen> {
         _loading = false;
       });
     } on ApiException catch (e) {
-      if (!mounted) return;
+      if (!mounted || requestId != _requestId) return;
       setState(() {
         _error = e.message;
         _loading = false;
       });
     } catch (_) {
-      if (!mounted) return;
+      if (!mounted || requestId != _requestId) return;
       setState(() {
         _error = 'Could not reach the server.';
         _loading = false;
@@ -89,13 +105,14 @@ class _InvoicesScreenState extends State<InvoicesScreen> {
   }
 
   Future<void> _loadMore() async {
+    final requestId = _requestId;
     setState(() => _loadingMore = true);
     try {
-      final json = await widget.session.api.get('/invoices', query: {
-        'page': '${_page + 1}',
-        'per_page': '$_perPage',
-      });
-      if (!mounted) return;
+      final json = await widget.session.api.get(
+        '/invoices',
+        query: _query(_page + 1),
+      );
+      if (!mounted || requestId != _requestId) return;
       final paged = Paged<Invoice>.fromJson(json, Invoice.fromJson);
       setState(() {
         _page += 1;
@@ -104,13 +121,45 @@ class _InvoicesScreenState extends State<InvoicesScreen> {
         _loadingMore = false;
       });
     } catch (_) {
-      if (!mounted) return;
+      if (!mounted || requestId != _requestId) return;
       setState(() => _loadingMore = false);
     }
   }
 
+  void _onStatusTap(String? status) {
+    if (_statusFilter == status) return;
+    setState(() => _statusFilter = status);
+    _load(reset: true);
+  }
+
   @override
   Widget build(BuildContext context) {
+    return Column(
+      children: [
+        SizedBox(
+          height: 48,
+          child: ListView(
+            scrollDirection: Axis.horizontal,
+            padding: const EdgeInsets.symmetric(horizontal: 12),
+            children: [
+              for (final entry in _filters.entries)
+                Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 4),
+                  child: FilterChip(
+                    label: Text(entry.value),
+                    selected: _statusFilter == entry.key,
+                    onSelected: (_) => _onStatusTap(entry.key),
+                  ),
+                ),
+            ],
+          ),
+        ),
+        Expanded(child: _buildList()),
+      ],
+    );
+  }
+
+  Widget _buildList() {
     if (_loading) return const Center(child: CircularProgressIndicator());
     if (_error != null) {
       return Center(
@@ -130,11 +179,18 @@ class _InvoicesScreenState extends State<InvoicesScreen> {
       );
     }
     if (_invoices.isEmpty) {
-      return const EmptyState(
-        icon: Icons.receipt_long,
-        title: 'No invoices yet',
-        subtitle: 'Create one from a job detail screen.',
-      );
+      var icon = Icons.receipt_long;
+      var title = 'No invoices yet';
+      var subtitle = 'Create one from a job detail screen.';
+      if (_statusFilter == 'unpaid') {
+        icon = Icons.check_circle;
+        title = 'No unpaid invoices';
+        subtitle = 'All invoices are paid.';
+      } else if (_statusFilter == 'paid') {
+        title = 'No paid invoices yet';
+        subtitle = 'Paid invoices will show up here.';
+      }
+      return EmptyState(icon: icon, title: title, subtitle: subtitle);
     }
     return RefreshIndicator(
       onRefresh: () => _load(reset: true),
@@ -173,13 +229,16 @@ class _InvoicesScreenState extends State<InvoicesScreen> {
                           fontSize: 12)),
                 ],
               ),
-              onTap: () => Navigator.push(
-                context,
-                MaterialPageRoute(
-                  builder: (_) => InvoiceDetailScreen(
-                      session: widget.session, invoiceId: inv.id),
-                ),
-              ),
+              onTap: () async {
+                await Navigator.push(
+                  context,
+                  MaterialPageRoute(
+                    builder: (_) => InvoiceDetailScreen(
+                        session: widget.session, invoiceId: inv.id),
+                  ),
+                );
+                if (mounted) _load(reset: true);
+              },
             ),
           );
         },

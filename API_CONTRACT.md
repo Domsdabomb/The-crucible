@@ -48,7 +48,7 @@ All errors use one shape, with an appropriate HTTP status:
 | 403  | `forbidden`           | Valid token, but wrong account type/role for this endpoint, or a technician accessing someone else's job |
 | 404  | `not_found`           | Unknown id or unknown `/api/v1/*` path               |
 | 405  | `method_not_allowed`  | Wrong HTTP method for the path                       |
-| 409  | `conflict`            | Duplicate unique value (e.g. customer phone)         |
+| 409  | `conflict`            | Duplicate unique value (e.g. customer phone), or a job that already has an invoice |
 | 422  | `invalid_transition`  | Job status change the state machine forbids          |
 | 423  | `account_locked`      | Too many failed logins; try again after 15 minutes   |
 | 429  | `rate_limited`        | Too many requests; back off and retry                |
@@ -267,7 +267,9 @@ quality_check, ready, picked_up, cancelled, warranty_return, closed`.
 
 ### `GET /invoices` — auth: staff + `role=admin`
 
-Paginated (`page`, `per_page`). Response `200`:
+Paginated (`page`, `per_page`). Optional `status` filter: `paid` or `unpaid`.
+An empty `status` means no filter. Any other value returns
+`400 validation_error`. Response `200`:
 ```json
 {
   "data": [
@@ -304,12 +306,36 @@ Request:
 { "job_id": 12, "coins_applied": 5, "notes": "Paid half cash" }
 ```
 Response `201`: the invoice object (same shape as above).
-Errors: `400 validation_error` (unknown job shape, bad coins),
-`404 not_found` (job id), `409 conflict`.
+Errors: `400 validation_error` (bad job id or coins), `404 not_found`
+(job id), `409 conflict` (the job already has an invoice; the message names
+that invoice's id).
 
 ### `GET /invoices/{id}` — auth: staff + `role=admin`
 
 Response `200`: the invoice object. Errors: `404 not_found`.
+
+### `POST /invoices/{id}/mark-paid` — auth: staff + `role=admin`
+
+Marks an unpaid invoice as paid and sets `paid_at` to the current UTC time.
+Response `200`: the updated invoice object (`status` is `paid`).
+Errors: `403 forbidden`, `404 not_found`, `409 conflict` (invoice is already
+marked paid).
+
+### `POST /invoices/{id}/send-sms` — auth: staff + `role=admin`
+
+Sends the customer an SMS with the job number, device, and amount due. For a
+paid invoice, the message says it is paid in full instead. Every attempt is
+written to `sms_log`. Response `200`:
+```json
+{
+  "success": true,
+  "provider_message_id": "abc123",
+  "error_message": null,
+  "sms_log_id": 18
+}
+```
+When the provider fails, `success` is `false` and `error_message` describes
+the failure. Errors: `403 forbidden`, `404 not_found`.
 
 ### `GET /customers` — auth: staff + `role=admin`
 

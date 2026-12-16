@@ -34,6 +34,7 @@ class _JobsScreenState extends State<JobsScreen> {
   String _search = '';
   int _page = 1;
   int _total = 0;
+  int _requestId = 0;
   static const _perPage = 20;
 
   @override
@@ -71,8 +72,10 @@ class _JobsScreenState extends State<JobsScreen> {
   }
 
   Future<void> _load({required bool reset}) async {
+    final requestId = ++_requestId;
     setState(() {
       _loading = true;
+      _loadingMore = false;
       _error = null;
       if (reset) {
         _page = 1;
@@ -81,7 +84,7 @@ class _JobsScreenState extends State<JobsScreen> {
     });
     try {
       final json = await widget.session.api.get('/jobs', query: _query(page: _page));
-      if (!mounted) return;
+      if (!mounted || requestId != _requestId) return;
       final paged = Paged<JobBrief>.fromJson(json, JobBrief.fromJson);
       setState(() {
         _jobs = paged.data;
@@ -89,13 +92,13 @@ class _JobsScreenState extends State<JobsScreen> {
         _loading = false;
       });
     } on ApiException catch (e) {
-      if (!mounted) return;
+      if (!mounted || requestId != _requestId) return;
       setState(() {
         _error = e.message;
         _loading = false;
       });
     } catch (_) {
-      if (!mounted) return;
+      if (!mounted || requestId != _requestId) return;
       setState(() {
         _error = 'Could not reach the server.';
         _loading = false;
@@ -104,11 +107,12 @@ class _JobsScreenState extends State<JobsScreen> {
   }
 
   Future<void> _loadMore() async {
+    final requestId = _requestId;
     setState(() => _loadingMore = true);
     try {
       final json =
           await widget.session.api.get('/jobs', query: _query(page: _page + 1));
-      if (!mounted) return;
+      if (!mounted || requestId != _requestId) return;
       final paged = Paged<JobBrief>.fromJson(json, JobBrief.fromJson);
       setState(() {
         _page += 1;
@@ -117,7 +121,7 @@ class _JobsScreenState extends State<JobsScreen> {
         _loadingMore = false;
       });
     } catch (_) {
-      if (!mounted) return;
+      if (!mounted || requestId != _requestId) return;
       setState(() => _loadingMore = false);
     }
   }
@@ -128,6 +132,7 @@ class _JobsScreenState extends State<JobsScreen> {
   }
 
   void _onStatusTap(String? status) {
+    if (_statusFilter == status) return;
     setState(() => _statusFilter = status);
     _load(reset: true);
   }
@@ -261,13 +266,16 @@ class _JobsScreenState extends State<JobsScreen> {
                       style: const TextStyle(fontWeight: FontWeight.w600)),
                 ],
               ),
-              onTap: () => Navigator.push(
-                context,
-                MaterialPageRoute(
-                  builder: (_) =>
-                      JobDetailScreen(session: widget.session, jobId: job.id),
-                ),
-              ),
+              onTap: () async {
+                await Navigator.push(
+                  context,
+                  MaterialPageRoute(
+                    builder: (_) =>
+                        JobDetailScreen(session: widget.session, jobId: job.id),
+                  ),
+                );
+                if (mounted) _load(reset: true);
+              },
             ),
           );
         },

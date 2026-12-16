@@ -1,5 +1,8 @@
 """Tests for the /api/v1 JSON API (mobile backend)."""
 
+import sqlite3
+import threading
+
 import pytest
 
 from app.services.auth import create_admin, hash_password
@@ -93,6 +96,18 @@ def _make_job(db, customer_id=None, technician_id=None, status="received",
     )
     db.commit()
     return job_id, customer_id
+
+
+def _make_invoice(db, job_id, customer_id, status="unpaid", paid_at=None):
+    """Insert an invoice directly; labour 10000 + GST 500 + PST 700 = 11200."""
+    cur = db.execute(
+        "INSERT INTO invoices "
+        "(job_id, customer_id, labour_cents, gst_cents, pst_cents, status, paid_at) "
+        "VALUES (?, ?, 10000, 500, 700, ?, ?)",
+        (job_id, customer_id, status, paid_at),
+    )
+    db.commit()
+    return cur.lastrowid
 
 
 def _api_headers(token):
@@ -263,6 +278,7 @@ def test_unknown_api_route_404_json(client):
 def test_dashboard_revenue(client, db, staff_token):
     job_id, cust_id = _make_job(db, labour_cents=10000, parts_cents=0,
                                 phone="+16045554444")
+    unpaid_job_id, _ = _make_job(db, customer_id=cust_id, labour_cents=5000)
     # paid invoice: 10000 + 5% GST + 7% PST = 11200
     db.execute(
         "INSERT INTO invoices (job_id, customer_id, labour_cents, gst_cents, pst_cents, status, paid_at) "
@@ -273,7 +289,7 @@ def test_dashboard_revenue(client, db, staff_token):
     db.execute(
         "INSERT INTO invoices (job_id, customer_id, labour_cents, gst_cents, pst_cents, status) "
         "VALUES (?, ?, 5000, 250, 350, 'unpaid')",
-        (job_id, cust_id),
+        (unpaid_job_id, cust_id),
     )
     db.commit()
 
@@ -283,8 +299,8 @@ def test_dashboard_revenue(client, db, staff_token):
     assert body["revenue"]["collected_cents"] == 11200
     assert body["revenue"]["outstanding_cents"] == 5600
     assert body["revenue"]["unpaid_count"] == 1
-    assert body["status_counts"]["received"] == 1
-    assert len(body["recent_jobs"]) == 1
+    assert body["status_counts"]["received"] == 2
+    assert len(body["recent_jobs"]) == 2
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -439,6 +455,68 @@ def test_technician_can_update_own_job_status(client, db, tech_token):
     assert resp.get_json()["status"] == "diagnosed"
 
 
+def test_job_create_sms_failure_still_saves(
+    client, db, staff_token, monkeypatch
+):
+    def fail_sms(*_args, **_kwargs):
+        raise RuntimeError("SMS provider crashed")
+
+    monkeypatch.setattr("app.api.routes.sms_intake", fail_sms)
+    resp = client.post(
+        "/api/v1/jobs", headers=_api_headers(staff_token),
+        json={
+            "customer_name": "SMS Fail Cust",
+            "customer_phone": "+16045550041",
+            "device_make": "Apple",
+            "device_model": "iPhone 14",
+        },
+    )
+    assert resp.status_code == 201
+    body = resp.get_json()
+    assert body["sms"]["success"] is False
+    assert "SMS provider crashed" in body["sms"]["error_message"]
+    row = db.execute(
+        "SELECT status FROM repair_jobs WHERE id = ?", (body["job_id"],)
+    ).fetchone()
+    assert row["status"] == "received"
+
+
+def test_job_update_ready_sms_failure_still_saves(
+    client, db, staff_token, monkeypatch
+):
+    job_id, _ = _make_job(db, status="quality_check", phone="+16045550042")
+
+    def fail_sms(*_args, **_kwargs):
+        raise RuntimeError("SMS provider crashed")
+
+    monkeypatch.setattr("app.api.routes.sms_ready", fail_sms)
+    resp = client.patch(
+        f"/api/v1/jobs/{job_id}", headers=_api_headers(staff_token),
+        json={"status": "ready"},
+    )
+    assert resp.status_code == 200
+    assert resp.get_json()["status"] == "ready"
+
+
+def test_job_update_pickup_reward_failure_still_saves(
+    client, db, staff_token, monkeypatch
+):
+    job_id, _ = _make_job(
+        db, status="ready", labour_cents=10000, phone="+16045550043"
+    )
+
+    def fail_reward(*_args, **_kwargs):
+        raise RuntimeError("wallet crashed")
+
+    monkeypatch.setattr("app.api.routes.reward_job_pickup", fail_reward)
+    resp = client.patch(
+        f"/api/v1/jobs/{job_id}", headers=_api_headers(staff_token),
+        json={"status": "picked_up"},
+    )
+    assert resp.status_code == 200
+    assert resp.get_json()["status"] == "picked_up"
+
+
 # ─────────────────────────────────────────────────────────────────────────────
 # Invoices
 # ─────────────────────────────────────────────────────────────────────────────
@@ -466,6 +544,82 @@ def test_invoice_create_unknown_job_404(client, staff_token):
     assert resp.status_code == 404
 
 
+def test_invoice_create_duplicate_job_409(client, db, staff_token):
+    job_id, _ = _make_job(db, labour_cents=10000, phone="+16045550026")
+    h = _api_headers(staff_token)
+    first = client.post("/api/v1/invoices", headers=h, json={"job_id": job_id})
+    assert first.status_code == 201
+    inv_id = first.get_json()["id"]
+
+    resp = client.post("/api/v1/invoices", headers=h, json={"job_id": job_id})
+    assert resp.status_code == 409
+    err = resp.get_json()["error"]
+    assert err["code"] == "conflict"
+    assert f"already has invoice {inv_id}" in err["message"]
+    count = db.execute(
+        "SELECT COUNT(*) AS cnt FROM invoices WHERE job_id = ?", (job_id,)
+    ).fetchone()["cnt"]
+    assert count == 1
+
+
+def test_invoice_job_unique_constraint(db):
+    job_id, cust_id = _make_job(db, phone="+16045550027")
+    _make_invoice(db, job_id, cust_id)
+    with pytest.raises(sqlite3.IntegrityError):
+        _make_invoice(db, job_id, cust_id)
+    db.rollback()
+
+
+def test_invoice_create_race_creates_one_invoice(
+    app, db, staff_token, monkeypatch
+):
+    job_id, cust_id = _make_job(db, labour_cents=10000, phone="+16045550028")
+    db.execute(
+        "INSERT INTO wallets (customer_id, balance_coins) VALUES (?, 10)",
+        (cust_id,),
+    )
+    db.commit()
+
+    from app.api.routes import calc_max_coins as real_calc_max_coins
+
+    barrier = threading.Barrier(2, timeout=10)
+
+    def slow_calc(subtotal_cents, balance_coins):
+        barrier.wait()
+        return real_calc_max_coins(subtotal_cents, balance_coins)
+
+    monkeypatch.setattr("app.api.routes.calc_max_coins", slow_calc)
+    results = []
+
+    def post_invoice():
+        c = app.test_client()
+        resp = c.post(
+            "/api/v1/invoices",
+            headers=_api_headers(staff_token),
+            json={"job_id": job_id, "coins_applied": 1},
+        )
+        results.append((resp.status_code, resp.get_json()))
+
+    threads = [threading.Thread(target=post_invoice) for _ in range(2)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=15)
+
+    assert sorted(code for code, _ in results) == [201, 409]
+    conflict = next(body for code, body in results if code == 409)
+    assert conflict["error"]["code"] == "conflict"
+    assert "already has invoice" in conflict["error"]["message"]
+    count = db.execute(
+        "SELECT COUNT(*) AS cnt FROM invoices WHERE job_id = ?", (job_id,)
+    ).fetchone()["cnt"]
+    assert count == 1
+    wallet = db.execute(
+        "SELECT balance_coins FROM wallets WHERE customer_id = ?", (cust_id,)
+    ).fetchone()
+    assert wallet["balance_coins"] == 9
+
+
 def test_invoice_create_too_many_coins_400(client, db, staff_token):
     job_id, _ = _make_job(db, labour_cents=10000, phone="+16045550009")
     resp = client.post("/api/v1/invoices", headers=_api_headers(staff_token),
@@ -475,19 +629,129 @@ def test_invoice_create_too_many_coins_400(client, db, staff_token):
 
 
 def test_invoice_list_paginated(client, db, staff_token):
-    job_id, _ = _make_job(db, labour_cents=1000, phone="+16045550010")
-    for _ in range(3):
-        db.execute(
-            "INSERT INTO invoices (job_id, customer_id, labour_cents) "
-            "SELECT ?, customer_id, 1000 FROM repair_jobs WHERE id = ?",
-            (job_id, job_id),
+    for i in range(3):
+        job_id, cust_id = _make_job(
+            db, labour_cents=1000, phone=f"+1604555001{i}"
         )
-    db.commit()
+        _make_invoice(db, job_id, cust_id)
     resp = client.get("/api/v1/invoices?per_page=2",
                       headers=_api_headers(staff_token))
     body = resp.get_json()
     assert body["total"] == 3
     assert len(body["data"]) == 2
+
+
+def test_invoice_list_filter_status(client, db, staff_token):
+    job1_id, cust_id = _make_job(db, phone="+16045550021")
+    job2_id, _ = _make_job(db, customer_id=cust_id)
+    paid_id = _make_invoice(
+        db, job1_id, cust_id, status="paid",
+        paid_at="2026-10-01T00:00:00.000Z",
+    )
+    _make_invoice(db, job2_id, cust_id)
+    h = _api_headers(staff_token)
+
+    resp = client.get("/api/v1/invoices?status=unpaid", headers=h)
+    body = resp.get_json()
+    assert resp.status_code == 200
+    assert body["total"] == 1
+    assert body["data"][0]["status"] == "unpaid"
+
+    resp = client.get("/api/v1/invoices?status=paid", headers=h)
+    body = resp.get_json()
+    assert resp.status_code == 200
+    assert body["total"] == 1
+    assert body["data"][0]["id"] == paid_id
+
+    resp = client.get("/api/v1/invoices?status=bogus", headers=h)
+    assert resp.status_code == 400
+    assert resp.get_json()["error"]["code"] == "validation_error"
+
+
+def test_invoice_mark_paid_200(client, db, staff_token):
+    job_id, cust_id = _make_job(db, phone="+16045550022")
+    inv_id = _make_invoice(db, job_id, cust_id)
+    h = _api_headers(staff_token)
+
+    resp = client.post(f"/api/v1/invoices/{inv_id}/mark-paid", headers=h)
+    assert resp.status_code == 200
+    body = resp.get_json()
+    assert body["id"] == inv_id
+    assert body["status"] == "paid"
+    assert body["paid_at"]
+
+    # Marking it paid again is a conflict.
+    resp = client.post(f"/api/v1/invoices/{inv_id}/mark-paid", headers=h)
+    assert resp.status_code == 409
+    assert resp.get_json()["error"]["code"] == "conflict"
+
+
+def test_invoice_actions_not_found_404(client, staff_token):
+    h = _api_headers(staff_token)
+    for action in ("mark-paid", "send-sms"):
+        resp = client.post(f"/api/v1/invoices/9999/{action}", headers=h)
+        assert resp.status_code == 404
+        assert resp.get_json()["error"]["code"] == "not_found"
+
+
+def test_invoice_send_sms_logs_attempt(client, db, staff_token):
+    job_id, cust_id = _make_job(
+        db, phone="+16045550023", name="SMS Cust"
+    )
+    inv_id = _make_invoice(db, job_id, cust_id)
+    resp = client.post(
+        f"/api/v1/invoices/{inv_id}/send-sms",
+        headers=_api_headers(staff_token),
+    )
+    assert resp.status_code == 200
+    body = resp.get_json()
+    # Tests disable the network, so the attempt is logged as failed.
+    assert body["success"] is False
+    assert body["error_message"]
+    assert body["sms_log_id"]
+
+    row = db.execute(
+        "SELECT message_body, status, job_id, customer_id "
+        "FROM sms_log ORDER BY id DESC LIMIT 1"
+    ).fetchone()
+    assert row["job_id"] == job_id
+    assert row["customer_id"] == cust_id
+    assert row["status"] == "failed"
+    assert "SMS Cust" in row["message_body"]
+    assert "$112.00 CAD" in row["message_body"]
+
+
+def test_invoice_send_sms_paid_message(client, db, staff_token):
+    job_id, cust_id = _make_job(db, phone="+16045550029", name="Paid Cust")
+    inv_id = _make_invoice(
+        db, job_id, cust_id, status="paid",
+        paid_at="2026-10-01T00:00:00.000Z",
+    )
+    resp = client.post(
+        f"/api/v1/invoices/{inv_id}/send-sms",
+        headers=_api_headers(staff_token),
+    )
+    assert resp.status_code == 200
+    row = db.execute(
+        "SELECT message_body FROM sms_log ORDER BY id DESC LIMIT 1"
+    ).fetchone()
+    assert "Amount due" not in row["message_body"]
+    assert "paid in full" in row["message_body"]
+    assert "$112.00 CAD" in row["message_body"]
+
+
+def test_invoice_actions_forbidden_for_non_admins(
+    client, db, tech_token, customer_token
+):
+    job_id, cust_id = _make_job(db, phone="+16045550024")
+    inv_id = _make_invoice(db, job_id, cust_id)
+    for token in (tech_token, customer_token):
+        h = _api_headers(token)
+        for action in ("mark-paid", "send-sms"):
+            resp = client.post(
+                f"/api/v1/invoices/{inv_id}/{action}", headers=h
+            )
+            assert resp.status_code == 403
 
 
 # ─────────────────────────────────────────────────────────────────────────────

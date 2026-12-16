@@ -18,6 +18,7 @@ All money is integer cents. Errors use one shape:
 """
 
 import functools
+import logging
 import sqlite3
 from datetime import datetime, timezone
 
@@ -28,6 +29,7 @@ from app.admin.routes import (
     VALID_PRIORITIES,
     VALID_STATUSES,
     _calc_tax,
+    _invoice_id_for_job,
     _job_filter_clause,
     _log_status_change,
     _validate_phone,
@@ -51,7 +53,12 @@ from app.services.customer_auth import (
     register_successful_login as customer_register_success,
 )
 from app.services.rate_limit import rate_limit
-from app.services.sms_service import sms_intake, sms_ready
+from app.services.sms_service import (
+    sms_error_result,
+    sms_intake,
+    sms_invoice,
+    sms_ready,
+)
 from app.services.wallet import (
     calc_max_coins,
     get_or_create_wallet,
@@ -60,6 +67,8 @@ from app.services.wallet import (
 )
 
 API_VERSION = "1"
+
+log = logging.getLogger(__name__)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -629,17 +638,23 @@ def api_job_create():
             changed_by="intake", note="Job created via API.",
         )
         db.commit()
-
-        sms_result = sms_intake(
-            phone=customer_phone, customer_name=customer_name,
-            job_id=job_id, customer_id=customer_id,
-        )
     except sqlite3.IntegrityError as e:
         db.execute("ROLLBACK")
         return _api_error("conflict", f"Could not save job (data conflict): {e}", 409)
     except Exception:
         db.execute("ROLLBACK")
         raise
+
+    # Side effect after commit: an SMS failure must not undo the saved job.
+    try:
+        sms_result = sms_intake(
+            phone=customer_phone, customer_name=customer_name,
+            job_id=job_id, customer_id=customer_id,
+        )
+    except Exception as e:
+        log.exception("Intake SMS failed for job %s", job_id)
+        db.rollback()  # clear any partial sms_log write
+        sms_result = sms_error_result(e)
 
     job, err = _get_job_or_error(job_id)
     return jsonify({
@@ -757,36 +772,40 @@ def api_job_update(job_id: int):
                 changed_by=changed_by, note=status_note,
             )
         db.commit()
-
-        # Side effects mirror the web flow (after commit).
-        if status_changing and new_status == "ready":
-            customer = db.execute(
-                "SELECT name, phone FROM customers WHERE id = ?",
-                (job["customer_id"],),
-            ).fetchone()
-            if customer:
-                sms_ready(
-                    phone=customer["phone"], customer_name=customer["name"],
-                    job_id=job_id, customer_id=job["customer_id"],
-                )
-        elif status_changing and new_status == "picked_up":
-            total = db.execute(
-                "SELECT total_cents FROM repair_jobs WHERE id = ?", (job_id,)
-            ).fetchone()
-            try:
-                reward_job_pickup(
-                    db, job["customer_id"], job_id,
-                    total["total_cents"] if total else 0,
-                )
-                db.commit()
-            except Exception:
-                pass  # reward failure must not block the update
     except sqlite3.IntegrityError as e:
         db.execute("ROLLBACK")
         return _api_error("conflict", f"Could not save changes (data conflict): {e}", 409)
     except Exception:
         db.execute("ROLLBACK")
         raise
+
+    # Side effects mirror the web flow (after commit). A failure must not
+    # undo the saved update or trigger a rollback with no open transaction.
+    if status_changing and new_status == "ready":
+        try:
+            customer = db.execute(
+                "SELECT name, phone FROM customers WHERE id = ?",
+                (job["customer_id"],),
+            ).fetchone()
+            sms_ready(
+                phone=customer["phone"], customer_name=customer["name"],
+                job_id=job_id, customer_id=job["customer_id"],
+            )
+        except Exception:
+            log.exception("Ready SMS failed for job %s", job_id)
+            db.rollback()
+    elif status_changing and new_status == "picked_up":
+        try:
+            total = db.execute(
+                "SELECT total_cents FROM repair_jobs WHERE id = ?", (job_id,)
+            ).fetchone()
+            reward_job_pickup(
+                db, job["customer_id"], job_id, total["total_cents"]
+            )
+            db.commit()
+        except Exception:
+            log.exception("Pickup reward failed for job %s", job_id)
+            db.rollback()  # remove any partial wallet write
 
     job, err = _get_job_or_error(job_id)
     return jsonify(_job_full(job, _job_history(job_id)))
@@ -800,19 +819,40 @@ _INVOICE_COLS = """
     i.*, c.name AS customer_name
 """
 
+_INVOICE_FROM = """
+    FROM invoices i JOIN customers c ON c.id = i.customer_id
+"""
+
+
+def _get_invoice(invoice_id: int):
+    return get_db().execute(
+        f"SELECT {_INVOICE_COLS} {_INVOICE_FROM} WHERE i.id = ?",
+        (invoice_id,),
+    ).fetchone()
+
 
 @api_bp.route("/invoices")
 @admin_required_api
 def api_invoice_list():
     db = get_db()
     page, per_page = _pagination()
+    status = request.args.get("status") or None
+    if status not in (None, "paid", "unpaid"):
+        return _api_error(
+            "validation_error", "status must be 'paid' or 'unpaid'.", 400
+        )
 
-    total = db.execute("SELECT COUNT(*) AS cnt FROM invoices").fetchone()["cnt"]
+    where, params = "", []
+    if status:
+        where, params = "WHERE i.status = ?", [status]
+
+    total = db.execute(
+        f"SELECT COUNT(*) AS cnt FROM invoices i {where}", params
+    ).fetchone()["cnt"]
     rows = db.execute(
-        f"SELECT {_INVOICE_COLS} FROM invoices i "
-        "JOIN customers c ON c.id = i.customer_id "
+        f"SELECT {_INVOICE_COLS} {_INVOICE_FROM} {where} "
         "ORDER BY i.created_at DESC LIMIT ? OFFSET ?",
-        (per_page, (page - 1) * per_page),
+        (*params, per_page, (page - 1) * per_page),
     ).fetchall()
     return _paged([_invoice_to_dict(r) for r in rows], total, page, per_page)
 
@@ -820,14 +860,59 @@ def api_invoice_list():
 @api_bp.route("/invoices/<int:invoice_id>")
 @admin_required_api
 def api_invoice_detail(invoice_id: int):
+    inv = _get_invoice(invoice_id)
+    if inv is None:
+        return _api_error("not_found", f"Invoice {invoice_id} not found.", 404)
+    return jsonify(_invoice_to_dict(inv))
+
+
+@api_bp.route("/invoices/<int:invoice_id>/mark-paid", methods=["POST"])
+@admin_required_api
+def api_invoice_mark_paid(invoice_id: int):
+    """Mark an invoice paid. The WHERE guard stops a second update."""
+    db = get_db()
+    cur = db.execute(
+        "UPDATE invoices SET status = 'paid', paid_at = ? "
+        "WHERE id = ? AND status = 'unpaid'",
+        (_now_iso(), invoice_id),
+    )
+    db.commit()
+    inv = _get_invoice(invoice_id)
+    if inv is None:
+        return _api_error("not_found", f"Invoice {invoice_id} not found.", 404)
+    if cur.rowcount == 0:
+        return _api_error("conflict", "Invoice is already marked paid.", 409)
+    return jsonify(_invoice_to_dict(inv))
+
+
+@api_bp.route("/invoices/<int:invoice_id>/send-sms", methods=["POST"])
+@admin_required_api
+def api_invoice_send_sms(invoice_id: int):
+    """Send the invoice amount-due SMS. Mirrors /admin/invoices/<id>/send-sms."""
     inv = get_db().execute(
-        f"SELECT {_INVOICE_COLS} FROM invoices i "
-        "JOIN customers c ON c.id = i.customer_id WHERE i.id = ?",
+        """
+        SELECT i.customer_id, i.job_id, i.amount_due_cents, i.status,
+               c.name AS customer_name, c.phone AS customer_phone,
+               d.make, d.model
+        FROM   invoices    i
+        JOIN   customers   c  ON c.id  = i.customer_id
+        JOIN   repair_jobs rj ON rj.id = i.job_id
+        JOIN   devices     d  ON d.id  = rj.device_id
+        WHERE  i.id = ?
+        """,
         (invoice_id,),
     ).fetchone()
     if inv is None:
         return _api_error("not_found", f"Invoice {invoice_id} not found.", 404)
-    return jsonify(_invoice_to_dict(inv))
+    return jsonify(sms_invoice(
+        phone=inv["customer_phone"],
+        customer_name=inv["customer_name"],
+        job_id=inv["job_id"],
+        customer_id=inv["customer_id"],
+        device=f"{inv['make']} {inv['model']}",
+        amount_due_cents=inv["amount_due_cents"],
+        paid=inv["status"] == "paid",
+    ))
 
 
 @api_bp.route("/invoices", methods=["POST"])
@@ -853,6 +938,13 @@ def api_invoice_create():
     ).fetchone()
     if job is None:
         return _api_error("not_found", f"Job {job_id} not found.", 404)
+    existing_invoice = _invoice_id_for_job(db, job_id)
+    if existing_invoice is not None:
+        return _api_error(
+            "conflict",
+            f"Job {job_id} already has invoice {existing_invoice}.",
+            409,
+        )
     job = dict(job)
 
     wallet = get_or_create_wallet(db, job["customer_id"])
@@ -866,7 +958,7 @@ def api_invoice_create():
         )
 
     try:
-        db.execute("BEGIN")
+        db.execute("BEGIN IMMEDIATE")
         if coins_to_apply > 0:
             spend_coins(
                 db, job["customer_id"], coins_to_apply,
@@ -891,17 +983,19 @@ def api_invoice_create():
         return _api_error("validation_error", str(e), 400)
     except sqlite3.IntegrityError as e:
         db.execute("ROLLBACK")
+        existing_invoice = _invoice_id_for_job(db, job_id)
+        if existing_invoice is not None:
+            return _api_error(
+                "conflict",
+                f"Job {job_id} already has invoice {existing_invoice}.",
+                409,
+            )
         return _api_error("conflict", f"Could not save invoice (data conflict): {e}", 409)
     except Exception:
         db.execute("ROLLBACK")
         raise
 
-    inv = db.execute(
-        f"SELECT {_INVOICE_COLS} FROM invoices i "
-        "JOIN customers c ON c.id = i.customer_id WHERE i.id = ?",
-        (invoice_id,),
-    ).fetchone()
-    return jsonify(_invoice_to_dict(inv)), 201
+    return jsonify(_invoice_to_dict(_get_invoice(invoice_id))), 201
 
 
 # ─────────────────────────────────────────────────────────────────────────────

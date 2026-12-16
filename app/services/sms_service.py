@@ -140,3 +140,34 @@ def sms_ready(phone: str, customer_name: str, job_id: int,
         f"at The Crucible (Job #{job_id}). See you soon!"
     )
     return send_sms(phone, msg, job_id=job_id, customer_id=customer_id)
+
+
+def sms_error_result(exc: Exception) -> dict:
+    """Failure result when sending raises an unexpected error."""
+    return {
+        "success": False,
+        "provider_message_id": None,
+        "error_message": str(exc) or "SMS could not be sent.",
+        "sms_log_id": None,
+    }
+
+
+def sms_invoice(phone: str, customer_name: str, job_id: int,
+                customer_id: int, device: str,
+                amount_due_cents: int, paid: bool = False) -> dict:
+    """Convenience wrapper: send the invoice message (due or paid in full)."""
+    dollars, cents = divmod(amount_due_cents, 100)
+    amount = f"${dollars}.{cents:02d} CAD"
+    if paid:
+        msg = (
+            f"Hi {customer_name}, your invoice for Job #{job_id} "
+            f"({device}) is paid in full ({amount}). "
+            f"Thank you for choosing The Crucible!"
+        )
+    else:
+        msg = (
+            f"Hi {customer_name}, your invoice for Job #{job_id} "
+            f"({device}) is ready. Amount due: {amount}. "
+            f"Thank you for choosing The Crucible!"
+        )
+    return send_sms(phone, msg, job_id=job_id, customer_id=customer_id)

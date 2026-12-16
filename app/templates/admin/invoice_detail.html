@@ -67,10 +67,12 @@
       <button type="submit" class="btn btn-primary">Mark as Paid</button>
     </form>
     {% endif %}
+    {% if inv.status != 'paid' %}
     <form method="post" action="/admin/invoices/{{ inv.id }}/send-sms">
       <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
       <button type="submit" class="btn btn-secondary">Send Invoice SMS</button>
     </form>
+    {% endif %}
     <a href="/admin/invoices" class="btn btn-secondary">All Invoices</a>
     <a href="/admin/jobs/{{ inv.job_id }}" class="btn btn-secondary">Back to Job</a>
   </div>
